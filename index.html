@@ -1052,6 +1052,14 @@ function normalizeRecipe(r){
     created: created, updated: +r.updated>0 ? +r.updated : created, sample: !!r.sample
   };
 }
+/* deletion records {id: ms}; forgotten after 120 days so the list cannot grow for ever */
+var TOMB_KEEP_MS=120*24*3600*1000;
+function cleanTombs(m){
+  var o={}, k, cut=Date.now()-TOMB_KEEP_MS;
+  if(m && typeof m==="object" && !Array.isArray(m))
+    for(k in m) if(m.hasOwnProperty(k) && +m[k]>cut) o[k]=+m[k];
+  return o;
+}
 function newCategory(name){ return {id:"c"+Math.random().toString(36).slice(2,8)+Date.now().toString(36).slice(-3), name:name}; }
 /* Runs on every load, import and sync pull. Add a field by defaulting it here, never by changing KEY. */
 function normalizeApp(d){
@@ -1060,6 +1068,9 @@ function normalizeApp(d){
          view:d.view==="cart" ? "cart" : "book",
          sort:SORT_IDS.indexOf(d.sort)>=0 ? d.sort : "title",
          savedAt:typeof d.savedAt==="string" && d.savedAt ? d.savedAt : nowIso(),
+         /* sync bookkeeping: when the cart/pantry/categories last changed, and what was deleted (id -> ms) */
+         stateAt:typeof d.stateAt==="string" ? d.stateAt : "",
+         deleted:cleanTombs(d.deleted), deletedCats:cleanTombs(d.deletedCats),
          categories:[], recipes:[], cart:{items:[], checked:{}, extras:[], hideChecked:false}, pantry:[], aisles:{}};
   var i, k, c, r, seen={}, name;
   if(Array.isArray(d.categories)){
@@ -1162,11 +1173,15 @@ function deleteRecipe(a, rid){
   var out=[], i;
   for(i=0;i<a.recipes.length;i++) if(a.recipes[i].id!==rid) out.push(a.recipes[i]);
   a.recipes=out; cartRemove(a, rid);
+  if(!a.deleted) a.deleted={};
+  a.deleted[rid]=Date.now();      /* so the other copy of the book knows this was deleted, not just never seen */
 }
 function deleteCategory(a, cid){
   var out=[], i;
   for(i=0;i<a.categories.length;i++) if(a.categories[i].id!==cid) out.push(a.categories[i]);
   a.categories=out;
+  if(!a.deletedCats) a.deletedCats={};
+  a.deletedCats[cid]=Date.now();
   for(i=0;i<a.recipes.length;i++) if(a.recipes[i].cat===cid) a.recipes[i].cat="";
 }
 function setPantry(a, key, on){
@@ -1201,11 +1216,93 @@ function mergeApp(base, inc){
   for(i=0;i<inc.recipes.length;i++){
     r=normalizeRecipe(JSON.parse(JSON.stringify(inc.recipes[i])));
     r.cat = r.cat && catMap.hasOwnProperty(r.cat) ? catMap[r.cat] : "";
-    if(!byId.hasOwnProperty(r.id)){ byId[r.id]=base.recipes.length; base.recipes.push(r); added++; }
+    if(!byId.hasOwnProperty(r.id)){ byId[r.id]=base.recipes.length; base.recipes.push(r); added++; if(base.deleted) delete base.deleted[r.id]; }
     else if((r.updated||0)>(base.recipes[byId[r.id]].updated||0)){ base.recipes[byId[r.id]]=r; updated++; }
   }
   for(j=0;j<inc.pantry.length;j++) if(base.pantry.indexOf(inc.pantry[j])<0) base.pantry.push(inc.pantry[j]);
   return {added:added, updated:updated};
+}
+
+/* ---- two-way sync merge ----
+   L = this device's book, R = the book in the sync file (both normalized). Returns a new book, L's view/theme/sort kept.
+   Recipes merge one by one: new on either side is added, the same recipe edited on both keeps the newer edit,
+   and a recipe deleted on either side is removed unless it was edited after the deletion.
+   Cart / pantry / aisles / categories merge as a block: whichever side changed them last wins, but a category
+   that exists on only one side is kept (unless it was deleted). */
+function maxMap(a, b){
+  var o={}, k;
+  for(k in a) if(a.hasOwnProperty(k)) o[k]=a[k];
+  for(k in b) if(b.hasOwnProperty(k) && !(o[k]>=b[k])) o[k]=b[k];
+  return o;
+}
+function sortedById(list){
+  var c=list.slice(0);
+  c.sort(function(x, y){ return x.id<y.id ? -1 : (x.id>y.id ? 1 : 0); });
+  return c;
+}
+/* everything that matters for "are these two books the same?", ignoring recipe order and save stamps */
+function contentSig(a){
+  return JSON.stringify([sortedById(a.recipes), a.categories, a.cart, a.pantry, a.aisles, a.deleted, a.deletedCats]);
+}
+function mergeSync(L, R){
+  var out=JSON.parse(JSON.stringify(L)), res={added:[], updated:0, removed:0}, i, j, k, c, r, lr;
+  out.deleted=maxMap(L.deleted, R.deleted);
+  out.deletedCats=maxMap(L.deletedCats, R.deletedCats);
+  var rNewer=(R.stateAt||"")>(L.stateAt||"");
+
+  /* categories: the newer side's list and order, plus anything only the other side has */
+  var win=rNewer ? R : L, lose=rNewer ? L : R, cats=[], seenId={}, seenName={}, mapWin={}, mapLose={};
+  for(i=0;i<win.categories.length;i++){
+    c=win.categories[i];
+    if(out.deletedCats.hasOwnProperty(c.id)){ mapWin[c.id]=""; continue; }
+    cats.push({id:c.id, name:c.name}); seenId[c.id]=1; seenName[c.name.toLowerCase()]=c.id; mapWin[c.id]=c.id;
+  }
+  for(i=0;i<lose.categories.length;i++){
+    c=lose.categories[i];
+    if(seenId.hasOwnProperty(c.id)){ mapLose[c.id]=c.id; continue; }
+    if(seenName.hasOwnProperty(c.name.toLowerCase())){ mapLose[c.id]=seenName[c.name.toLowerCase()]; continue; }   /* same name made on both devices */
+    if(out.deletedCats.hasOwnProperty(c.id)){ mapLose[c.id]=""; continue; }
+    cats.push({id:c.id, name:c.name}); seenId[c.id]=1; seenName[c.name.toLowerCase()]=c.id; mapLose[c.id]=c.id;
+  }
+  out.categories=cats;
+  var mapL=rNewer ? mapLose : mapWin, mapR=rNewer ? mapWin : mapLose;
+  function remap(rec, map){ rec.cat=(rec.cat && map.hasOwnProperty(rec.cat)) ? map[rec.cat] : ""; return rec; }
+
+  /* recipes */
+  var byId={}, recs=[];
+  for(i=0;i<L.recipes.length;i++){
+    lr=remap(JSON.parse(JSON.stringify(L.recipes[i])), mapL);
+    byId[lr.id]=recs.length; recs.push(lr);
+  }
+  for(i=0;i<R.recipes.length;i++){
+    r=remap(JSON.parse(JSON.stringify(R.recipes[i])), mapR);
+    var t=out.deleted[r.id];
+    if(byId.hasOwnProperty(r.id)){
+      lr=recs[byId[r.id]];
+      if((r.updated||0)>(lr.updated||0)){ recs[byId[r.id]]=r; res.updated++; }
+    }else if(!(t && t>=(r.updated||0))){
+      byId[r.id]=recs.length; recs.push(r); res.added.push(r.title);
+    }
+  }
+  var kept=[];
+  for(i=0;i<recs.length;i++){
+    var tt=out.deleted[recs[i].id];
+    if(tt && tt>=(recs[i].updated||0)){ res.removed++; continue; }        /* deleted on one side, not touched since */
+    if(tt) delete out.deleted[recs[i].id];                                 /* edited after the delete: it lives */
+    kept.push(recs[i]);
+  }
+  out.recipes=kept;
+
+  /* cart, pantry, aisles: the side that changed them last */
+  if(rNewer){
+    out.cart=JSON.parse(JSON.stringify(R.cart)); out.pantry=R.pantry.slice(0);
+    out.aisles=JSON.parse(JSON.stringify(R.aisles)); out.stateAt=R.stateAt;
+  }
+  var m=normalizeApp(out);
+  m.savedAt=nowIso();
+  res.app=m;
+  res.changed=contentSig(m)!==contentSig(L);
+  return res;
 }
 
 /* ============================ load / save / undo ============================ */
@@ -1223,8 +1320,15 @@ function persistLocal(){
     return false;
   }
 }
+/* "state" = the parts that are not recipes (cart, pantry, aisles, categories). They are merged as a whole:
+   whichever copy changed them last wins. stateAt records when that was. */
+var lastStateSig="";
+function stateSig(a){ return JSON.stringify([a.cart, a.pantry, a.aisles, a.categories]); }
+function markState(){ lastStateSig=stateSig(app); }
 function save(){
   app.savedAt=nowIso();
+  var sg=stateSig(app);
+  if(sg!==lastStateSig){ lastStateSig=sg; app.stateAt=nowIso(); }
   clearTimeout(saveTimer);
   saveTimer=setTimeout(persistLocal, 200);
   syncSchedule();
@@ -1372,7 +1476,13 @@ function applyImport(u, mode){
   if(!n){ showToast("That file is not a Recipe Book backup.", "", null); return; }
   var snap=snapshot(), msg;
   importPhotos(u.photos);
-  if(mode==="replace"){ app=n; msg="Replaced with "+n.recipes.length+" "+plural(n.recipes.length,"recipe"); }
+  if(mode==="replace"){
+    /* whatever the old book had that the new one lacks counts as deleted, so a synced device does not bring it back */
+    var keep={}, q;
+    for(q=0;q<n.recipes.length;q++) keep[n.recipes[q].id]=1;
+    n.deleted=maxMap(n.deleted, app.deleted);
+    for(q=0;q<app.recipes.length;q++) if(!keep.hasOwnProperty(app.recipes[q].id)) n.deleted[app.recipes[q].id]=Date.now();
+    app=n; msg="Replaced with "+n.recipes.length+" "+plural(n.recipes.length,"recipe"); }
   else{
     var r=mergeApp(app, n);
     msg="Added "+r.added+" new, updated "+r.updated;
@@ -1410,7 +1520,7 @@ function readLinked(){
 }
 function syncSchedule(){
   if(!sync.handle) return;
-  if(sync.status==="needperm" || sync.status==="conflict" || sync.status==="error") return;
+  if(sync.status==="needperm") return;
   clearTimeout(sync.timer);
   sync.timer=setTimeout(function(){ syncWrite(false); }, 2500);
 }
@@ -1418,24 +1528,67 @@ function syncNote(status, msg){
   sync.status=status; sync.msg=msg||""; sync.busy=false;
   syncPaint(); syncRedraw();
 }
-function syncWrite(force){
-  if(!sync.handle || sync.busy) return Promise.resolve(false);
-  sync.busy=true; syncPaint();
-  return readLinked().then(function(cur){
-    if(!force && cur && cur.savedAt && sync.lastSeen && cur.savedAt>sync.lastSeen){
-      syncNote("conflict"); return false;
+/* Write this book to the file. */
+function writeFile(){
+  app.savedAt=nowIso();
+  var env=envelope(), text=JSON.stringify(env);
+  return sync.handle.createWritable().then(function(w){
+    return w.write(text).then(function(){ return w.close(); });
+  }).then(function(){ sync.lastSeen=env.savedAt; persistLocal(); return true; });
+}
+/* Read the file and, if someone else changed it since we last looked, merge it into this book.
+   Resolves {remote, applied, summary}: remote is the file's book (or null if the file is empty / not ours). */
+function mergeFromFile(){
+  return readLinked().then(function(u){
+    if(!u) return {remote:null, applied:false, summary:""};
+    if(u.savedAt && u.savedAt===sync.lastSeen) return {remote:null, applied:false, summary:"", same:true};
+    var n=normalizeApp(JSON.parse(JSON.stringify(u.app)));
+    if(!n) return {remote:null, applied:false, summary:""};
+    importPhotos(u.photos);
+    sync.lastSeen=u.savedAt || sync.lastSeen;
+    var m=mergeSync(app, n), parts=[];
+    if(m.changed){
+      app=m.app; markState(); persistLocal(); renderAll();
+      if(m.added.length) parts.push(m.added.length===1 ? "added “"+m.added[0]+"”" : "added "+m.added.length+" recipes");
+      if(m.updated) parts.push("updated "+m.updated);
+      if(m.removed) parts.push("removed "+m.removed);
     }
-    var env=envelope(), text=JSON.stringify(env);
-    return sync.handle.createWritable().then(function(w){
-      return w.write(text).then(function(){ return w.close(); });
-    }).then(function(){
-      sync.lastSeen=env.savedAt; syncNote("linked"); return true;
-    });
-  }).then(null, function(err){
-    syncNote("error", (err && err.message) ? err.message : "could not write the file");
-    return false;
+    return {remote:n, applied:m.changed, summary:parts.join(", ")};
   });
 }
+function syncFail(err){
+  syncNote("error", (err && err.message) ? err.message : "sync did not work");
+  return false;
+}
+/* Save: pick up anything new from the file first, then write the combined book. */
+function syncWrite(force){
+  if(!sync.handle) return Promise.resolve(false);
+  if(sync.busy){ if(!force) syncSchedule(); return Promise.resolve(false); }
+  sync.busy=true; syncPaint();
+  return (force ? Promise.resolve(null) : mergeFromFile()).then(function(r){
+    return writeFile().then(function(){
+      syncNote("linked");
+      if(r && r.summary) showToast("Synced: "+r.summary, "", null);
+      return true;
+    });
+  }).then(null, syncFail);
+}
+/* Look for changes made elsewhere (other device, other tab). Cheap when nothing changed. */
+function syncCheck(){
+  if(!sync.handle || sync.busy) return Promise.resolve(false);
+  if(sync.status==="needperm") return Promise.resolve(false);
+  sync.busy=true;
+  return mergeFromFile().then(function(r){
+    /* the file lacked something we have (an edit made while offline, say): put the combined book back */
+    if(r.remote && contentSig(app)!==contentSig(r.remote)) return writeFile().then(function(){ return r; });
+    return r;
+  }).then(function(r){
+    syncNote("linked");
+    if(r.summary) showToast("Synced: "+r.summary, "", null);
+    return true;
+  }).then(null, syncFail);
+}
+/* "Use the file's version": replace this book with what is in the file. */
 function syncPull(){
   return readLinked().then(function(u){
     if(!u){ syncNote("error","that file has no recipe book in it"); return false; }
@@ -1443,25 +1596,38 @@ function syncPull(){
     if(!n){ syncNote("error","that file could not be read"); return false; }
     var snap=snapshot();
     importPhotos(u.photos);
-    app=n; app.savedAt=u.savedAt || app.savedAt;
+    app=n; app.savedAt=u.savedAt || app.savedAt; markState();
     persistLocal(); sync.lastSeen=app.savedAt; syncNote("linked"); renderAll();
     showToast("Loaded from "+(sync.name || "the sync file"), "Undo", function(){ restoreSnapshot(snap); });
     return true;
   }, function(){ syncNote("error","could not read the file"); return false; });
 }
+/* the three starter recipes are only a demo: a book that already has real recipes should not gain them */
+function dropSamples(a){
+  var out=[], i;
+  for(i=0;i<a.recipes.length;i++){ if(a.recipes[i].sample) cartRemove(a, a.recipes[i].id); else out.push(a.recipes[i]); }
+  a.recipes=out;
+}
 function linkHandle(h, direction){
-  sync.handle=h; sync.name=h.name || "recipebook.json"; sync.status="linked"; sync.msg="";
+  sync.handle=h; sync.name=h.name || "recipebook.json"; sync.status="linked"; sync.msg=""; sync.lastSeen=null;
   kvSet("handle", h).then(null, function(){
     sync.msg="linked for this session only: this browser would not remember the file"; syncPaint(); syncRedraw();
   });
+  sync.busy=true;
   return readLinked().then(function(u){
-    if(!u){ sync.lastSeen=null; return syncWrite(true); }
-    sync.lastSeen=u.savedAt;
-    if(direction==="pull") return syncPull();
-    var mine=app.savedAt || "";
-    if(u.savedAt && (!mine || u.savedAt>mine)){ syncNote("conflict"); return false; }
-    return syncWrite(true);
-  });
+    if(!u) return writeFile().then(function(){ syncNote("linked"); return true; });          /* empty file: start it from this book */
+    if(direction==="pull"){ sync.busy=false; return syncPull(); }
+    var hasReal=false, i;
+    for(i=0;i<u.app.recipes.length;i++) if(!u.app.recipes[i].sample) hasReal=true;
+    if(hasReal) dropSamples(app);
+    return mergeFromFile().then(function(r){
+      return writeFile().then(function(){
+        syncNote("linked");
+        showToast(r.summary ? "Linked and merged: "+r.summary : "Linked to "+sync.name, "", null);
+        return true;
+      });
+    });
+  }).then(null, syncFail);
 }
 function pickerFailed(err){
   if(err && err.name==="AbortError") return;
@@ -1494,13 +1660,8 @@ function syncReconnect(){
   askPerm(sync.handle, true).then(function(p){
     if(p!=="granted"){ syncNote("needperm"); return; }
     sync.status="linked";
-    return readLinked().then(function(u){
-      if(u && u.savedAt){
-        sync.lastSeen=u.savedAt;
-        if(!app.savedAt || u.savedAt>app.savedAt) sync.status="conflict";
-      }
-      syncPaint(); syncRedraw();
-    });
+    syncPaint(); syncRedraw();
+    return syncCheck();
   });
 }
 function syncUnlink(){
@@ -1509,15 +1670,10 @@ function syncUnlink(){
   kvDel("handle").then(null, function(){});
   syncPaint(); syncRedraw();
 }
+/* called when the page regains focus and every 20 s while it is visible */
 function syncPoll(){
-  if(!sync.handle || sync.busy) return;
-  if(sync.status==="needperm" || sync.status==="conflict") return;
-  readLinked().then(function(u){
-    if(u && u.savedAt && sync.lastSeen && u.savedAt>sync.lastSeen){
-      syncNote("conflict");
-      showToast("A newer copy arrived in the sync file. Open Sync to choose.", "", null);
-    }
-  }, function(){});
+  if(typeof document!=="undefined" && document.visibilityState==="hidden") return;
+  syncCheck();
 }
 function stampText(iso){
   if(!iso) return "never";
@@ -1547,15 +1703,11 @@ function syncInit(){
     return permFor(h, true).then(function(p){
       if(p!=="granted"){ syncNote("needperm"); return; }
       sync.status="linked";
-      return readLinked().then(function(u){
-        if(u && u.savedAt){
-          sync.lastSeen=u.savedAt;
-          if(!app.savedAt || u.savedAt>app.savedAt){ sync.status="conflict"; }
-        }
-        syncPaint(); syncRedraw();
-      });
+      syncPaint(); syncRedraw();
+      return syncCheck();         /* open the page, get whatever the other device added */
     });
   }, function(){});
+  setInterval(syncPoll, 20000);
 }
 
 /* ===================================================================
@@ -1847,7 +1999,7 @@ function recipeCard(r, hint){
 }
 function toggleFav(id){
   var r=findRecipe(app, id); if(!r) return;
-  r.fav=!r.fav; save(); renderAll();
+  r.fav=!r.fav; r.updated=Date.now(); save(); renderAll();
   if(ui.openId===id) drawRecipe();
 }
 function toggleCart(id){
@@ -1902,7 +2054,7 @@ function dropRecipe(rid, spec){
   var r=findRecipe(app, rid);
   if(!r || !spec) return;
   if(spec==="cart"){ if(cartAdd(app, rid)) showToast("Added “"+r.title+"” to your cart", "View cart", goCart); }
-  else if(spec==="fav"){ r.fav=true; showToast("Added to favorites", "", null); }
+  else if(spec==="fav"){ r.fav=true; r.updated=Date.now(); showToast("Added to favorites", "", null); }
   else if(spec.slice(0,4)==="cat:"){
     r.cat=spec.slice(4); r.updated=Date.now();
     showToast("Moved to "+(r.cat ? catName(app, r.cat) : "Uncategorized"), "", null);
@@ -2543,13 +2695,14 @@ function drawSyncDialog(){
   }else{
     body.appendChild(h("p", {cls:"note", text:"Keep your whole book (photos included) in one file, ideally in a Dropbox folder, and open the page in Chrome or Edge on each computer."}));
     if(sync.handle){
-      body.appendChild(h("div", {cls:"banner"}, [h("b", {text:sync.name}), h("span", {text:st==="linked" ? "Saved "+stampText(sync.lastSeen) : (st==="conflict" ? "changed somewhere else" : (st==="needperm" ? "needs permission" : (st==="error" ? "error" : "")))})]));
+      body.appendChild(h("div", {cls:"banner"}, [h("b", {text:sync.name}), h("span", {text:st==="linked" ? "Synced "+stampText(sync.lastSeen) : (st==="needperm" ? "needs permission" : (st==="error" ? "error" : ""))})]));
       if(sync.msg) body.appendChild(h("p", {cls:"note", style:"color:var(--danger)", text:sync.msg}));
-      if(st==="conflict") body.appendChild(h("p", {text:"The file holds a different version than this page. Load the file to take its recipes (your current book is kept in Undo), or overwrite the file with what is on screen."}));
+      body.appendChild(h("p", {cls:"note", text:"Changes merge automatically: a recipe added or edited on another device appears here within about 20 seconds, and yours go to the file a moment after you save. If the same recipe was edited in both places, the newer edit wins."}));
       if(st==="needperm") foot.push(h("button", {cls:"btn primary", text:"Reconnect", onclick:syncReconnect}));
       foot.push(h("button", {cls:"btn", text:"Unlink", onclick:syncUnlink}));
-      foot.push(h("button", {cls:"btn", text:"Load from file", onclick:function(){ syncPull(); }}));
-      foot.push(h("button", {cls:"btn"+(st==="conflict" ? "" : " primary"), text:st==="conflict" ? "Overwrite file with mine" : "Save now", onclick:function(){ syncWrite(true); }}));
+      foot.push(h("button", {cls:"btn", title:"Throw away this book's contents and take the file's", text:"Use file's version", onclick:function(){ syncPull(); }}));
+      foot.push(h("button", {cls:"btn", title:"Throw away the file's contents and write this book over it", text:"Use mine", onclick:function(){ syncWrite(true); }}));
+      foot.push(h("button", {cls:"btn primary", text:"Sync now", onclick:function(){ syncWrite(false); }}));
     }else{
       foot.push(h("button", {cls:"btn", text:"Link existing file…", onclick:syncPickExisting}));
       foot.push(h("button", {cls:"btn primary", text:"Create new file…", onclick:syncCreateNew}));
@@ -2570,9 +2723,10 @@ function mainMenu(anchor){
     {icon:"☰", label:"Manage categories…", run:openCategories},
     {icon:"⌂", label:"Pantry staples…", run:openPantry},
     hasSample ? {icon:"🗑", label:"Remove sample recipes", run:function(){
-      var snap=snapshot(), j, out=[];
-      for(j=0;j<app.recipes.length;j++){ if(app.recipes[j].sample) cartRemove(app, app.recipes[j].id); else out.push(app.recipes[j]); }
-      app.recipes=out; save(); renderAll();
+      var snap=snapshot(), j, ids=[];
+      for(j=0;j<app.recipes.length;j++) if(app.recipes[j].sample) ids.push(app.recipes[j].id);
+      for(j=0;j<ids.length;j++) deleteRecipe(app, ids[j]);
+      save(); renderAll();
       showToast("Sample recipes removed", "Undo", function(){ restoreSnapshot(snap); });
     }} : "-",
     "-",
@@ -2586,6 +2740,7 @@ function mainMenu(anchor){
 /* ============================ wiring ============================ */
 function init(){
   app=loadApp();
+  markState();
   persistLocal();
   $("btnAdd").onclick=function(){ openEditor(null); };
   $("segBook").onclick=function(){ setView("book"); };
@@ -2641,6 +2796,7 @@ function init(){
     if(files.length){ e.preventDefault(); ui.edit.takeFiles(files); }
   });
   window.addEventListener("focus", syncPoll);
+  document.addEventListener("visibilitychange", syncPoll);
   window.addEventListener("beforeunload", function(){ persistLocal(); });
   renderAll();
   photosInit();
